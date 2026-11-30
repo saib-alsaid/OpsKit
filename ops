@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# OpsKit - Linux Operations Toolkit
+# Ana komut dosyası: komutları ayrıştırır ve modülleri çağırır.
+# Sorumlu: Saeb
+
+OPS_VERSION="1.0.0"
+
+# --- Gerçek dizini bul (symlink ile /usr/local/bin/ops'tan çağrılsa da çalışsın) ---
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ $SOURCE != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+OPS_ROOT="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+OPS_MODULES="$OPS_ROOT/modules"
+OPS_REPORTS="$OPS_ROOT/reports"
+
+# =====================================================================
+# ORTAK ÇIKTI FORMATI (tüm modüller bu fonksiyonları kullanır)
+# =====================================================================
+ops_set_colors() {
+  if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    C_RED=$'\e[31m'; C_GREEN=$'\e[32m'; C_YELLOW=$'\e[33m'
+    C_BLUE=$'\e[34m'; C_BOLD=$'\e[1m'; C_RESET=$'\e[0m'
+  else
+    ops_no_color
+  fi
+}
+ops_no_color() { C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_BOLD=""; C_RESET=""; }
+
+ops_header()  { printf '\n%s=== %s ===%s\n' "$C_BOLD" "$1" "$C_RESET"; }
+ops_kv()      { printf '  %-20s %s\n' "$1:" "$2"; }
+ops_info()    { printf '%s[BİLGİ]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ops_ok()      { printf '%s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+ops_warn()    { printf '%s[UYARI]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+ops_err()     { printf '%s[HATA]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+ops_has()     { command -v "$1" >/dev/null 2>&1; }
+ops_require() {
+  local c
+  for c in "$@"; do
+    ops_has "$c" || { ops_err "Gerekli komut bulunamadı: $c (kurulum için: sudo apt install ...)"; return 1; }
+  done
+}
+
+# =====================================================================
+# MODÜL YÜKLEME
+# =====================================================================
+ops_load_module() {
+  local f="$OPS_MODULES/$1.sh"
+  if [[ ! -f $f ]]; then
+    ops_err "Modül dosyası bulunamadı: modules/$1.sh"
+    return 1
+  fi
+  # shellcheck source=/dev/null
+  source "$f"
+}
+
+# ops_call <modül> <fonksiyon> [argümanlar...]
+ops_call() {
+  local mod="$1" fn="$2"
+  shift 2
+  ops_load_module "$mod" || return 1
+  if ! declare -F "$fn" >/dev/null; then
+    ops_err "'$mod' modülünde '$fn' fonksiyonu tanımlı değil."
+    return 1
+  fi
+  "$fn" "$@"
+}
+
+# =====================================================================
+# YARDIM
+# =====================================================================
+usage() {
+  cat <<USAGE
+OpsKit $OPS_VERSION - Linux Operations Toolkit
+
+Kullanım: ops <komut> [seçenekler]
+
+Sistem:
+  status               Genel sistem durumu
+  resources            CPU ve RAM kullanımı
+  disk                 Disk kullanımı
+  processes            En çok kaynak tüketen işlemler
+
+Servisler ve Loglar:
+  services             Servis durumları ve başarısız servisler
+  logs <servis|dosya> [kelime]   Logları analiz et (örn: ops logs nginx)
+
+Ağ:
+  ip                   IP adresleri ve ağ arayüzleri
+  check [sunucu]       İnternet/sunucu bağlantı kontrolü (varsayılan: 1.1.1.1)
+  ports [--processes]  Açık portlar (--processes: portu kullanan işlemler, sudo önerilir)
+
+Rapor:
+  diagnose             Genel sistem teşhis raporu
+  diagnose --json      Raporu JSON formatında üret
+  diagnose --save      Raporu reports/ klasörüne de kaydet
+
+Diğer:
+  help                 Bu yardım mesajı
+  version              Sürüm bilgisi
+USAGE
+}
+
+# =====================================================================
+# KOMUTLAR
+# =====================================================================
+cmd_ports() {
+  case "${1:-}" in
+    "")                ops_call network network_ports ;;
+    -p|--processes)    ops_call network network_port_processes ;;
+    *) ops_err "Bilinmeyen seçenek: '$1'. Kullanım: ops ports [--processes]"; return 2 ;;
+  esac
+}
+
+cmd_logs() {
+  if [[ $# -lt 1 ]]; then
+    ops_err "Eksik parametre. Kullanım: ops logs <servis|dosya> [kelime]"
+    return 2
+  fi
+  ops_call logs logs_analyze "$@"
+}
+
+cmd_services() {
+  ops_call services services_status || return $?
+  ops_call services services_failed
+}
+
+# --- diagnose: her modül <modül>_summary fonksiyonu ile key=value satırları üretir ---
+DIAG_MODULES=(system:system_summary services:services_summary logs:logs_summary network:network_summary)
+
+collect_summary() {
+  ( ops_load_module "$1" 2>/dev/null && declare -F "$2" >/dev/null && "$2" ) 2>/dev/null
+}
+
+json_escape() {
+  local s=${1//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/}
+  s=${s//$'\n'/\\n}
+  printf '%s' "$s"
+}
+
+json_value() {
+  if [[ $1 =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+    printf '%s' "$1"
+  else
+    printf '"%s"' "$(json_escape "$1")"
+  fi
+}
+
+diagnose_text() {
+  local entry mod fn data k v
+  printf '%sOpsKit Sistem Teşhis Raporu%s\n' "$C_BOLD" "$C_RESET"
+  printf 'Tarih : %s\nMakine: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$(hostname)"
+  for entry in "${DIAG_MODULES[@]}"; do
+    mod=${entry%%:*}; fn=${entry#*:}
+    ops_header "${mod^^}"
+    if data=$(collect_summary "$mod" "$fn"); then
+      while IFS='=' read -r k v; do
+        [[ -z $k ]] && continue
+        ops_kv "$k" "$v"
+      done <<< "$data"
+    else
+      printf '  (modül kullanılamıyor veya henüz hazır değil)\n'
+    fi
+  done
+}
+
+diagnose_json() {
+  local first_mod=1 first_kv entry mod fn data k v
+  printf '{\n  "generated_at": "%s",\n  "hostname": "%s",\n  "version": "%s",\n  "modules": {\n' \
+    "$(date -Iseconds)" "$(json_escape "$(hostname)")" "$OPS_VERSION"
+  for entry in "${DIAG_MODULES[@]}"; do
+    mod=${entry%%:*}; fn=${entry#*:}
+    (( first_mod )) || printf ',\n'
+    first_mod=0
+    printf '    "%s": ' "$mod"
+    if data=$(collect_summary "$mod" "$fn"); then
+      printf '{'
+      first_kv=1
+      while IFS='=' read -r k v; do
+        [[ -z $k ]] && continue
+        (( first_kv )) || printf ','
+        first_kv=0
+        printf '\n      "%s": %s' "$(json_escape "$k")" "$(json_value "$v")"
+      done <<< "$data"
+      printf '\n    }'
+    else
+      printf '{ "error": "modül kullanılamıyor" }'
+    fi
+  done
+  printf '\n  }\n}\n'
+}
+
+cmd_diagnose() {
+  local json=0 save=0 a ext file
+  for a in "$@"; do
+    case "$a" in
+      --json) json=1 ;;
+      --save) save=1 ;;
+      *) ops_err "Bilinmeyen seçenek: '$a'. Kullanım: ops diagnose [--json] [--save]"; return 2 ;;
+    esac
+  done
+
+  if (( save )); then
+    ops_no_color
+    ext="txt"; (( json )) && ext="json"
+    mkdir -p "$OPS_REPORTS" 2>/dev/null || { ops_err "reports/ klasörü oluşturulamadı."; return 1; }
+    file="$OPS_REPORTS/diagnose-$(date +%Y%m%d-%H%M%S).$ext"
+    if (( json )); then diagnose_json > "$file"; else diagnose_text > "$file"; fi
+    cat "$file"
+    ops_info "Rapor kaydedildi: $file" >&2
+  else
+    if (( json )); then diagnose_json; else diagnose_text; fi
+  fi
+}
+
+# =====================================================================
+# ANA AKIŞ
+# =====================================================================
+main() {
+  ops_set_colors
+  local cmd="${1:-help}"
+  (( $# )) && shift
+
+  case "$cmd" in
+    status)     ops_call system system_status "$@" ;;
+    resources)  ops_call system system_resources "$@" ;;
+    disk)       ops_call system system_disk "$@" ;;
+    processes)  ops_call system system_processes "$@" ;;
+    services)   cmd_services "$@" ;;
+    logs)       cmd_logs "$@" ;;
+    ip)         ops_call network network_info "$@" ;;
+    check)      ops_call network network_check "$@" ;;
+    ports)      cmd_ports "$@" ;;
+    diagnose)   cmd_diagnose "$@" ;;
+    help|-h|--help)       usage ;;
+    version|-v|--version) echo "OpsKit $OPS_VERSION" ;;
+    *)
+      ops_err "Bilinmeyen komut: '$cmd'"
+      echo "Kullanılabilir komutları görmek için: ops help" >&2
+      return 2
+      ;;
+  esac
+}
+
+main "$@"
+exit $?
